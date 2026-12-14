@@ -119,8 +119,6 @@ jobs:
     name: A2A TCK (JSON-RPC) / ${{ matrix.path }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    # Bifrost answers streaming and extended-card requests itself, against 3 MUST requirements (README)
-    continue-on-error: ${{ matrix.path == 'bifrost' }}
     strategy:
       fail-fast: false
       matrix:
@@ -159,7 +157,15 @@ jobs:
           for i in $(seq 1 120); do curl -fs http://127.0.0.1:18199/.well-known/agent-card.json > /dev/null && exit 0; sleep 1; done
           exit 1
       - name: Run the TCK
+        if: matrix.path != 'bifrost'
         run: cd "$RUNNER_TEMP/a2a-tck" && .venv/bin/python run_tck.py --sut-host http://127.0.0.1:18199 --transport jsonrpc
+      # Bifrost answers streaming and extended-card requests itself, against 3 MUST requirements (README);
+      # the job fails only if the failed tests differ from bifrost/tck-known-failures.txt
+      - name: Run the TCK (known Bifrost failures allowed)
+        if: matrix.path == 'bifrost'
+        run: |
+          (cd "$RUNNER_TEMP/a2a-tck" && .venv/bin/python run_tck.py --sut-host http://127.0.0.1:18199 --transport jsonrpc) || true
+          python .github/scripts/check-tck-failures.py "$RUNNER_TEMP/a2a-tck/reports/junitreport.xml" bifrost/tck-known-failures.txt
       - name: Keep the TCK report
         if: always()
         uses: actions/upload-artifact@v4

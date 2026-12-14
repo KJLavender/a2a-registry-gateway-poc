@@ -1,0 +1,9 @@
+# A2A TCK tests that fail through Bifrost v2.9.1 (README, "Swap in Bifrost").
+# CI passes the Bifrost TCK job only when exactly these fail; update this list when upgrading Bifrost.
+# Bifrost answers message/stream itself with an empty body (MUST)
+tests.compatibility.core_operations.test_error_handling.TestCapabilityStreaming::test_streaming_not_supported_jsonrpc
+tests.compatibility.jsonrpc.test_error_codes.TestJsonRpcErrorCodeMappings::test_unsupported_operation_error
+# Bifrost answers the extended-card request with -32007 instead of -32004 (MUST)
+tests.compatibility.core_operations.test_error_handling.TestCapabilityExtendedCard::test_extended_card_not_supported_jsonrpc
+# Bifrost serves agent cards with "private, no-cache" and no max-age
+tests.compatibility.agent_card.test_agent_card_caching.TestAgentCardCacheControl::test_cache_control_has_max_age

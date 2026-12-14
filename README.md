@@ -168,7 +168,7 @@ What is different:
 
 Before using it for real:
 
-- TCK through Bifrost: 53 MUST requirements pass and 3 fail; the agent alone and the other two gateways pass 55. Bifrost answers streaming and extended-card requests itself instead of passing on the agent's "not supported": a streaming request gets an SSE stream, and the extended card gets `-32007` instead of `-32004`. The card without `max-age` also fails a SHOULD. CI runs this job but does not fail on it.
+- TCK through Bifrost: 53 MUST requirements pass and 3 fail; the agent alone and the other two gateways pass 55. Bifrost answers streaming and extended-card requests itself instead of passing on the agent's "not supported": a streaming request gets an SSE stream, and the extended card gets `-32007` instead of `-32004`. The card without `max-age` also fails a SHOULD. These tests are listed in `bifrost/tck-known-failures.txt`; CI fails this job only when the failed tests differ from that list.
 - At startup Bifrost downloads an MCP server catalog from getbifrost.ai and model pricing data (about 17,000 records). We found no switch to turn this off, only a setting for the catalog URL.
 - Bifrost blocks connections to private addresses. The PoC allows 127.0.0.1 with `a2a_private_allowlist` and `mcp_oauth_private_allowlist`.
 - A2A needs Bifrost's SQLite config store. An MCP server's URL cannot be changed after it is created, even with `source_of_truth: config.json`; the PoC starts a new container each time.

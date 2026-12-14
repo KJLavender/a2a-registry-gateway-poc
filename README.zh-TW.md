@@ -168,7 +168,7 @@ POC_GATEWAY=bifrost python -m unittest -v
 
 真的要用之前要知道：
 
-- 透過 Bifrost 跑 TCK：MUST 等級的要求 53 項通過、3 項失敗；Agent 單獨跑和另外兩種 Gateway 都是 55 項通過。Bifrost 會自己回應串流和 extended card 的請求，而不是把 Agent「不支援」的回覆轉回來：串流請求拿到的是 SSE，extended card 拿到 `-32007` 而不是 `-32004`。card 沒有 `max-age` 另外沒過一項 SHOULD。CI 會跑這個 job，但它失敗不會讓 CI 失敗。
+- 透過 Bifrost 跑 TCK：MUST 等級的要求 53 項通過、3 項失敗；Agent 單獨跑和另外兩種 Gateway 都是 55 項通過。Bifrost 會自己回應串流和 extended card 的請求，而不是把 Agent「不支援」的回覆轉回來：串流請求拿到的是 SSE，extended card 拿到 `-32007` 而不是 `-32004`。card 沒有 `max-age` 另外沒過一項 SHOULD。這些測試列在 `bifrost/tck-known-failures.txt`；只有失敗的測試跟清單不一樣時，CI 的這個 job 才會失敗。
 - Bifrost 啟動時會從 getbifrost.ai 下載一份 MCP server 目錄，還有模型價格資料（約 17,000 筆）。我們沒找到關掉的開關，只有一個可以改目錄網址的設定。
 - Bifrost 會擋掉連到私有位址的連線。PoC 用 `a2a_private_allowlist` 和 `mcp_oauth_private_allowlist` 放行 127.0.0.1。
 - A2A 需要 Bifrost 的 SQLite 設定庫。MCP server 建立之後網址就不能改，就算設 `source_of_truth: config.json` 也一樣；PoC 每次都開新的容器。
