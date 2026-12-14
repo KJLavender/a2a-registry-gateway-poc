@@ -30,7 +30,7 @@ def make_consult(settings: Settings) -> Consult:
                    "A2A-Version": A2A_VERSION, "Txn-Token": txn_token}
         if traceparent:
             headers["traceparent"] = traceparent
-        url = f"{settings.gateway_url}/agents/{target}/a2a"
+        url = settings.gateway_a2a_url(target)
         task = rpc_call(url, "SendMessage", {"message": text_message(ROLE_USER, text),
                                              "configuration": {"returnImmediately": True}}, headers=headers)["task"]
         deadline = time.time() + WAIT

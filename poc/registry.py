@@ -38,6 +38,10 @@ from poc.txn import HEADER as TXN_HEADER, TxnVerifier
 
 log = logging.getLogger("poc.registry")
 COMPONENT = "agent-registry"
+# Service account (client_credentials) of the gateway; Keycloak names it the same way
+GATEWAY_SERVICE_ACCOUNT = "service-account-agent-gateway"
+CATALOG_METHODS = {"initialize", "notifications/initialized", "ping", "tools/list", "resources/list",
+                   "resources/templates/list", "prompts/list", "server/discover"}
 URI_SCHEME = "a2a-task://"
 REQUIRED_CARD_FIELDS = ("name", "description", "version", "supportedInterfaces", "capabilities",
                         "defaultInputModes", "defaultOutputModes", "skills")
@@ -197,10 +201,18 @@ class Catalog:
             self.sync()
 
     def a2a_endpoint(self, agent_id: str) -> str:
-        return f"{self.settings.gateway_url}/agents/{agent_id}/a2a"
+        return self.settings.gateway_a2a_url(agent_id)
 
     def card_url(self, agent_id: str) -> str:
-        return f"{self.settings.gateway_url}/agents/{agent_id}/.well-known/agent-card.json"
+        return self.settings.gateway_card_url(agent_id)
+
+
+def _rpc_method(req: Request) -> str:
+    try:
+        msg = req.json()
+    except ValueError:
+        return ""
+    return str(msg.get("method", "")) if isinstance(msg, dict) else ""
 
 
 def parse_task_uri(uri: str) -> tuple[str, str, float | None]:
@@ -273,6 +285,12 @@ class AgentRegistry(McpServer):
     def _authenticate(self, req: Request) -> Principal | Response:
         try:
             principal = Principal.from_claims(self.verify(req.bearer or "", "agent-registry"))
+            if principal.username == GATEWAY_SERVICE_ACCOUNT:
+                # A gateway that aggregates tools (Bifrost) lists them once with its own service account,
+                # before any user calls. Catalog methods return no user data, so no Txn-Token is needed.
+                if _rpc_method(req) in CATALOG_METHODS:
+                    return principal
+                raise TokenError("the gateway's service account may only list the registry's tools")
             # The runtime, the transaction id and its purpose come from the gateway's Txn-Token
             return self.txn.bind(principal, req.headers.get(TXN_HEADER, ""))
         except TokenError as e:
@@ -289,9 +307,9 @@ class AgentRegistry(McpServer):
         return rpc_call(self.catalog.a2a_endpoint(agent_id), method, params, headers=self._gateway_headers(ctx, sp))
 
     def _access(self, agent_ids: list[str], ctx: McpContext, sp: trace.Span) -> dict[str, Any] | None:
-        if self.settings.gateway_impl == "agentgateway":
-            # agentgateway has no indication endpoint; evaluate the same policy file locally.
-            # It is only an indication: agentgateway's CEL rules make the real decision.
+        if self.settings.gateway_impl != "builtin":
+            # agentgateway and Bifrost have no indication endpoint; evaluate the same policy file locally.
+            # It is only an indication: the gateway (through the PDP) makes the real decision.
             p = ctx.principal
             return {a: self.policy.access_indication(p, a, self.approvals.has_grant(p.sub, a)) for a in agent_ids}
         status, body, _ = http("POST", f"{self.settings.gateway_url}/internal/access-check",
@@ -398,9 +416,9 @@ class AgentRegistry(McpServer):
         })
 
     def _restore_approval(self, agent_id: str, ctx: McpContext, sp: trace.Span) -> None:
-        """agentgateway's PDP uses up an approval when it allows the call; give it back if the call failed.
-        (The built-in gateway does this itself.)"""
-        if self.settings.gateway_impl != "agentgateway":
+        """The PDP (behind agentgateway or Bifrost) uses up an approval when it allows the call; give it back
+        if the call failed. (The built-in gateway does this itself.)"""
+        if self.settings.gateway_impl == "builtin":
             return
         try:
             http("POST", f"{self.settings.pdp_url}/approvals/restore", json_body={"agent_id": agent_id},
@@ -435,10 +453,13 @@ class AgentRegistry(McpServer):
     # --- MCP resources ---------------------------------------------------------------
 
     def list_resource_templates(self, ctx: McpContext) -> list[dict[str, Any]]:
-        return [{"uriTemplate": URI_SCHEME + "{agent_id}/{task_id}", "name": "a2a-task",
+        # {?wait} (RFC 6570) declares the optional query; gateways that route reads by template (Bifrost)
+        # would otherwise treat a URI with ?wait= as matching no template
+        return [{"uriTemplate": URI_SCHEME + "{agent_id}/{task_id}{?wait}", "name": "a2a-task",
                  "title": "A2A task state",
                  "description": "Live state, questions and artifacts of a delegated A2A task. "
-                                "A read waits (bounded) for the next state change.",
+                                "A read waits (bounded) for the next state change; ?wait=<seconds> "
+                                "shortens that wait.",
                  "mimeType": "application/json"}]
 
     def list_resources(self, ctx: McpContext) -> list[dict[str, Any]]:

@@ -41,6 +41,7 @@ def _fake_chat_webhook(req: Request) -> Response:
     WEBHOOK.append(req.json())
     return Response(200, {"ok": True})
 AGW = Settings(agent_ports={"_": 0}).gateway_impl == "agentgateway"
+BIFROST = Settings(agent_ports={"_": 0}).gateway_impl == "bifrost"
 
 
 def setUpModule() -> None:
@@ -86,11 +87,12 @@ def registry_side(user: str, runtime: str = "orchestrator-runtime") -> tuple[str
                                 "agent-gateway")
 
 
-def a2a_post(path: str, token: str, rpc: dict, txn: str | None = None) -> tuple[int, object]:
+def a2a_post(agent_id: str, token: str, rpc: dict, txn: str | None = None, suffix: str = "") -> tuple[int, object]:
+    """POST to the gateway's JSON-RPC endpoint for agent_id (each gateway has its own route layout)."""
     headers = {"Authorization": f"Bearer {token}", "A2A-Version": "1.0"}
     if txn:
         headers["Txn-Token"] = txn
-    status, body, _ = http("POST", f"{SETTINGS.gateway_url}{path}", json_body=rpc, headers=headers)
+    status, body, _ = http("POST", SETTINGS.gateway_a2a_url(agent_id) + suffix, json_body=rpc, headers=headers)
     return status, body
 
 
@@ -199,12 +201,10 @@ class Discovery(unittest.TestCase):
         # At the gateway, a hidden agent must look exactly like one that does not exist (status and body)
         headers = {"Authorization": f"Bearer {login(SETTINGS, 'bob', 'orchestrator-runtime')}", "A2A-Version": "1.0"}
         rpc = {"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {"message": text_message(ROLE_USER, "x")}}
-        for suffix, body in ((".well-known/agent-card.json", None), ("a2a", rpc)):
+        for url, body in ((SETTINGS.gateway_card_url, None), (SETTINGS.gateway_a2a_url, rpc)):
             method = "GET" if body is None else "POST"
-            hidden = http(method, f"{SETTINGS.gateway_url}/agents/security-forensics/{suffix}", json_body=body,
-                          headers=headers)
-            missing = http(method, f"{SETTINGS.gateway_url}/agents/no-such-agent/{suffix}", json_body=body,
-                           headers=headers)
+            hidden = http(method, url("security-forensics"), json_body=body, headers=headers)
+            missing = http(method, url("no-such-agent"), json_body=body, headers=headers)
             self.assertEqual(hidden[0], 404)
             self.assertEqual(hidden[:2], missing[:2])
         erin, _ = mcp_for("erin").call_tool("search_agents", {"query": "調查可疑登入告警 資安鑑識"})
@@ -270,7 +270,7 @@ class Authorization(unittest.TestCase):
         self.assertEqual(err.exception.code, -32002)
         _, is_error = bob.call_tool("cancel_task", {"task_id": inv["task_id"]})
         self.assertTrue(is_error)
-        status, body, _ = http("POST", f"{SETTINGS.gateway_url}/agents/it-helpdesk/a2a", json_body={
+        status, body, _ = http("POST", SETTINGS.gateway_a2a_url("it-helpdesk"), json_body={
             "jsonrpc": "2.0", "id": 1, "method": "GetTask", "params": {"id": inv["task_id"]}}, headers={
             "Authorization": f"Bearer {login(SETTINGS, 'bob', 'orchestrator-runtime')}", "A2A-Version": "1.0"})
         self.assertEqual(body["error"]["code"], -32001)
@@ -347,23 +347,23 @@ class TransactionTokens(unittest.TestCase):
 
     def test_internal_caller_needs_the_transaction_token(self):
         _, internal = registry_side("alice")
-        status, _ = a2a_post("/agents/it-helpdesk/a2a", internal, self.RPC)
+        status, _ = a2a_post("it-helpdesk", internal, self.RPC)
         self.assertEqual(status, 401)
 
     def test_purpose_limits_what_the_registry_may_do(self):
         user_token, internal = registry_side("alice")
         gate = TxnGate(SETTINGS)
-        status, body = a2a_post("/agents/it-helpdesk/a2a", internal, self.RPC, gate.mint(user_token, "search_agents"))
+        status, body = a2a_post("it-helpdesk", internal, self.RPC, gate.mint(user_token, "search_agents"))
         self.assertEqual(status, 403)
         self.assertIn("purpose", body["error"]["message"])
-        status, body = a2a_post("/agents/it-helpdesk/a2a", internal, self.RPC, gate.mint(user_token, "invoke_agent"))
+        status, body = a2a_post("it-helpdesk", internal, self.RPC, gate.mint(user_token, "invoke_agent"))
         self.assertEqual(status, 200, body)
         self.assertTrue(body["result"]["task"]["id"])
 
     def test_transaction_token_must_match_the_user(self):
         _, internal = registry_side("alice")
         bob_txn = TxnGate(SETTINGS).mint(login(SETTINGS, "bob", "orchestrator-runtime"), "invoke_agent")
-        status, _ = a2a_post("/agents/it-helpdesk/a2a", internal, self.RPC, bob_txn)
+        status, _ = a2a_post("it-helpdesk", internal, self.RPC, bob_txn)
         self.assertEqual(status, 401)
 
     def test_two_transaction_tokens_are_refused(self):
@@ -458,21 +458,41 @@ class TransactionTokens(unittest.TestCase):
     def test_gateway_keeps_a2a_http_details(self):
         token = login(SETTINGS, "alice", "orchestrator-runtime")
         auth = {"Authorization": f"Bearer {token}"}
-        card_url = f"{SETTINGS.gateway_url}/agents/it-helpdesk/.well-known/agent-card.json"
+        card_url = SETTINGS.gateway_card_url("it-helpdesk")
         status, _, headers = http("GET", card_url, headers=auth)
         self.assertEqual(status, 200)
-        self.assertIn("max-age", headers.get("cache-control", ""))
+        if BIFROST:
+            # Bifrost fetches the agent's card on every request and rewrites it (its own URLs, an x-bf-vk
+            # scheme), so it serves the result as uncacheable instead of passing on the agent's max-age
+            self.assertIn("no-cache", headers.get("cache-control", ""))
+        else:
+            self.assertIn("max-age", headers.get("cache-control", ""))
         # agentgateway 1.7 cannot rewrite a 304 card (it answered 503), so it always sends the full card
         self.assertEqual(http("GET", card_url, headers={**auth, "If-None-Match": headers["etag"]})[0],
                          200 if AGW else 304)
-        status, body = a2a_post("/agents/it-helpdesk/a2a/", token, {  # trailing slash, as the TCK sends it
-            "jsonrpc": "2.0", "id": 1, "method": "GetTask", "params": {"id": "nope"}})
+        rpc = {"jsonrpc": "2.0", "id": 1, "method": "GetTask", "params": {"id": "nope"}}
+        if BIFROST:
+            # Bifrost answers a trailing slash with a 308 to the path without it (308 keeps POST and body)
+            status, _, headers = http("POST", SETTINGS.gateway_a2a_url("it-helpdesk") + "/", json_body=rpc,
+                                      headers={**auth, "A2A-Version": "1.0"})
+            self.assertEqual(status, 308)
+            self.assertEqual(headers["location"], SETTINGS.gateway_a2a_url("it-helpdesk"))
+            suffix = ""
+        else:
+            suffix = "/"  # trailing slash, as the TCK sends it
+        status, body = a2a_post("it-helpdesk", token, rpc, suffix=suffix)
         self.assertEqual(body["error"]["code"], -32001)
 
     def test_a2a_version_header_required(self):
-        status, body, _ = http("POST", f"{SETTINGS.gateway_url}/agents/it-helpdesk/a2a", json_body={
+        status, body, _ = http("POST", SETTINGS.gateway_a2a_url("it-helpdesk"), json_body={
             "jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {"message": text_message(ROLE_USER, "hi")}},
             headers={"Authorization": f"Bearer {login(SETTINGS, 'alice', 'orchestrator-runtime')}"})
+        if BIFROST:
+            # Bifrost's A2A server (a2a-go) accepts a request without the header and always speaks 1.0 to
+            # the agent, so the agent never sees a 0.3 request to refuse
+            self.assertEqual(status, 200)
+            self.assertIn("result", body)
+            return
         self.assertEqual(body["error"]["code"], -32009)
 
 
@@ -483,7 +503,8 @@ class Observability(unittest.TestCase):
         spans = [s for s in traceview.load(SETTINGS.trace_file) if s["trace_id"] == out.trace_id]
         components = {s["component"] for s in spans}
         expected = {"frontend", "runtime", "agent-registry", "agent:report-analyst"}
-        self.assertTrue(expected | ({"agent-gateway"} if not AGW else set()) <= components)
+        # agentgateway and Bifrost do not write to our JSONL file; the PDP does, for both
+        self.assertTrue(expected | ({"agent-gateway"} if not (AGW or BIFROST) else set()) <= components)
         ids = {s["span_id"] for s in spans}
         orphans = [s for s in spans if s["parent_id"] and s["parent_id"] not in ids]
         if AGW:
@@ -493,6 +514,11 @@ class Observability(unittest.TestCase):
             gateway_log = (SETTINGS.var_dir / "agentgateway.log").read_text(encoding="utf-8")
             self.assertIn(f"trace.id={out.trace_id}", gateway_log)
             self.assertNotIn("eyJ", gateway_log)
+        elif BIFROST:
+            # Bifrost passes the traceparent on unchanged and adds no span to it, so nothing is orphaned
+            self.assertEqual(orphans, [])
+            self.assertIn("policy-decision-point", components)
+            self.assertNotIn("eyJ", (SETTINGS.var_dir / "bifrost.log").read_text(encoding="utf-8"))
         else:
             self.assertEqual(orphans, [])
         # One transaction id from the registry to the agent, and the agent knows the origin runtime
@@ -580,7 +606,7 @@ class AgentsAskingAgents(unittest.TestCase):
             txn = gate.replace(txn, agent, "a2a")
         caller_token = exchange(exchange(user_token, "agent-gateway", f"agent:{caller}"), f"agent:{caller}",
                                 "agent-gateway")
-        return a2a_post(f"/agents/{target}/a2a", caller_token, AgentsAskingAgents.RPC, txn)
+        return a2a_post(target, caller_token, AgentsAskingAgents.RPC, txn)
 
     @staticmethod
     def with_policy(change):
@@ -650,7 +676,7 @@ class AgentsAskingAgents(unittest.TestCase):
         user_token = login(SETTINGS, "alice", "orchestrator-runtime")
         caller_token = exchange(exchange(user_token, "agent-gateway", "agent:report-analyst"),
                                 "agent:report-analyst", "agent-gateway")
-        self.assertEqual(a2a_post("/agents/it-helpdesk/a2a", caller_token, self.RPC)[0], 401)
+        self.assertEqual(a2a_post("it-helpdesk", caller_token, self.RPC)[0], 401)
         txn = TxnGate(SETTINGS).mint(user_token, "invoke_agent")
         status, body, _ = http("POST", f"{SETTINGS.txn_url}/token", form={  # only the gateway may replace
             "grant_type": TOKEN_EXCHANGE, "requested_token_type": "urn:ietf:params:oauth:token-type:txn_token",
@@ -776,6 +802,16 @@ class BoundApprovals(unittest.TestCase):
         self.assertTrue(is_error)
         self.assertEqual(late["effect"], "approval_required")
         self.assertFalse(self.ask(dave, "300 元 郵資")[1])  # still valid without the patch; use it up
+
+
+class NewerMcpClients(unittest.TestCase):
+    def test_tool_name_repeated_in_a_header(self):
+        """Newer MCP clients (Claude Code among them) repeat the method and tool name in Mcp-Method and
+        Mcp-Name headers, which must match the body. Bifrost checks that after its plugin renames the tool."""
+        alice = mcp_for("alice")
+        alice.extra_headers = {"Mcp-Method": "tools/call", "Mcp-Name": "whoami"}
+        result, is_error = alice.call_tool("whoami", {})
+        self.assertFalse(is_error, result)
 
 
 class InputValidation(unittest.TestCase):

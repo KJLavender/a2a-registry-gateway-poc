@@ -1,6 +1,7 @@
 """Start the whole stack (IdP, agents, registry, gateway) in one process.
 
-With POC_GATEWAY=agentgateway the gateway is the agentgateway binary instead of poc/gateway.py.
+With POC_GATEWAY=agentgateway the gateway is the agentgateway binary instead of poc/gateway.py;
+with POC_GATEWAY=bifrost it is Bifrost with the PoC's plugin, in Docker (poc/bifrost_config.py).
 """
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from http.server import ThreadingHTTPServer
 
-from poc import agw_config
+from poc import agw_config, bifrost_config
 from poc.agents.base import A2AAgent
 from poc.agents.consult import make_consult
 from poc.agents.demo import build_agents
@@ -39,6 +40,7 @@ class Stack:
     registry: AgentRegistry
     gateway: AgentGateway | None
     agentgateway: subprocess.Popen | None = None
+    bifrost: subprocess.Popen | None = None
     _stop: threading.Event = field(default_factory=threading.Event)
 
     def close(self) -> None:
@@ -46,6 +48,8 @@ class Stack:
         if self.agentgateway is not None and self.settings.otlp_endpoint:
             time.sleep(6)  # agentgateway batches spans (~5 s); a hard stop on Windows would drop them
         _stop_process(self.agentgateway)
+        if self.bifrost is not None:
+            bifrost_config.stop(self.settings, self.bifrost)
         _close_servers(self.servers)
 
 
@@ -136,7 +140,7 @@ def start_stack(settings: Settings) -> Stack:
     try:
         return _start(settings, servers)
     except Exception:
-        _close_servers(servers)  # an agentgateway that failed to start is stopped in _start_agentgateway
+        _close_servers(servers)  # a gateway process that failed to start is stopped where it was started
         raise
 
 
@@ -170,6 +174,9 @@ def _start(settings: Settings, servers: list[ThreadingHTTPServer]) -> Stack:
     if settings.gateway_impl == "agentgateway":
         stack = Stack(settings, servers, agents, registry, None, _start_agentgateway(settings))
         threading.Thread(target=_regenerate_on_policy_change, args=(stack,), daemon=True).start()
+    elif settings.gateway_impl == "bifrost":
+        # Every rule lives in the PDP, so a policy change needs no config reload
+        stack = Stack(settings, servers, agents, registry, None, bifrost=bifrost_config.start(settings))
     else:
         gateway = AgentGateway(settings, policy, verify, TokenExchanger(settings, "agent-gateway"), approvals,
                                notifier)
