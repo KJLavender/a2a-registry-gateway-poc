@@ -32,8 +32,10 @@ class Settings:
     pdp_port: int = 18400
     txn_port: int = 18500
     agent_ports: dict[str, int] = field(default_factory=dict)
-    # "builtin" = poc/gateway.py; "agentgateway" = the agentgateway binary configured from policy.json
+    # "builtin" = poc/gateway.py; "agentgateway" = the agentgateway binary configured from policy.json;
+    # "bifrost" = Bifrost with the PoC's plugin (bifrost/), run in Docker
     gateway_impl: str = field(default_factory=lambda: os.environ.get("POC_GATEWAY", "builtin"))
+    bifrost_image: str = field(default_factory=lambda: os.environ.get("POC_BIFROST_IMAGE", "a2a-poc-bifrost:v2.9.1"))
     agentgateway_bin: Path = field(default_factory=lambda: Path(os.environ.get(
         "POC_AGENTGATEWAY_BIN", ROOT / "bin" / _AGENTGATEWAY_ASSET)))
     # Multiplier for simulated agent work time (tests use a smaller value).
@@ -93,6 +95,21 @@ class Settings:
 
     def agent_url(self, agent_id: str) -> str:
         return self.url(self.agent_ports[agent_id])
+
+    def gateway_agent_base(self, agent_id: str) -> str:
+        """Where the gateway serves one agent: `<base>/a2a` (JSON-RPC) and `<base>/.well-known/agent-card.json`.
+
+        Bifrost has its own route layout; its JSON-RPC endpoint is `<base>/json-rpc`, see gateway_a2a_url.
+        """
+        if self.gateway_impl == "bifrost":
+            return f"{self.gateway_url}/agents/a2a/{agent_id}"
+        return f"{self.gateway_url}/agents/{agent_id}"
+
+    def gateway_a2a_url(self, agent_id: str) -> str:
+        return self.gateway_agent_base(agent_id) + ("/json-rpc" if self.gateway_impl == "bifrost" else "/a2a")
+
+    def gateway_card_url(self, agent_id: str) -> str:
+        return self.gateway_agent_base(agent_id) + "/.well-known/agent-card.json"
 
     @property
     def trace_file(self) -> Path:

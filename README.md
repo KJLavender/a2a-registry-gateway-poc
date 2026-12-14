@@ -13,7 +13,7 @@ Claude Code / demo runtime  (MCP client, signed in as a user)
         │  Bearer token
         ▼
 Agent Gateway  :18000   one policy check point for MCP and A2A
-        │               (poc/gateway.py, or the agentgateway binary)
+        │               (poc/gateway.py, the agentgateway binary, or Bifrost)
         │  token exchange (the user's token is never forwarded)
         │  + a transaction token that says who started the request (Txn-Token service :18500)
         ▼
@@ -35,12 +35,13 @@ Keycloak :18080  optional, the real thing (keycloak/docker-compose.yml)
 | `poc/agents/` | A2A 1.0 server and four demo agents (IT helpdesk, KPI report analyst, expense approver, hidden security forensics), plus `sdk_agent.py`, a leave-request agent built on the official A2A SDK, and `consult.py`, how one agent asks another through the gateway |
 | `poc/idp.py` + `config/users.json` | Fake users, groups and roles; token exchange rules |
 | `poc/keycloak_realm.py` + `keycloak/` | Keycloak realm generated from the same config, and a compose file to run it |
-| `poc/pdp.py` + `poc/approvals.py` + `poc/notify.py` | Policy decision point for A2A calls (used by both gateways), approval requests and their notifications |
+| `poc/pdp.py` + `poc/approvals.py` + `poc/notify.py` | Policy decision point (used by every gateway), approval requests and their notifications |
+| `poc/bifrost_config.py` + `bifrost/` | Bifrost as the gateway: its config, the container, and the plugin that asks the PDP (Go) |
 | `poc/txn.py` | Transaction Token Service: one signed token per request that carries the user, the runtime, the purpose and the agents that delegated through every hop |
 | `poc/tck_sut.py` | The PoC's A2A server set up for the official A2A TCK (compatibility test kit) |
 | `poc/keycloak_delegation.py` | Keycloak delegation setup and a browser-style login for the delegation tests |
 | `poc/common/trace.py` | W3C trace context across every hop, written to `var/traces.jsonl` and optionally sent over OTLP |
-| `tests/` | 49 acceptance tests (search, authorization, approvals, transaction tokens, agents asking agents, async tasks, tracing, the SDK agent), 6 A2A conformance tests, 2 search tests and 6 Keycloak delegation tests |
+| `tests/` | 50 acceptance tests (search, authorization, approvals, transaction tokens, agents asking agents, async tasks, tracing, the SDK agent), 6 A2A conformance tests, 2 search tests and 6 Keycloak delegation tests |
 
 All agent data is simulated. No real system is touched.
 
@@ -128,6 +129,51 @@ All tests pass with both gateways. What is still different:
 
 Claude Code also worked through agentgateway in our run: `search_agents`, `invoke_agent`, then one resource read.
 
+## Swap in Bifrost
+
+[Bifrost](https://github.com/maximhq/bifrost) is an open source AI gateway (Go, Apache-2.0) from Maxim AI. It started as a gateway for LLM APIs; it now also serves MCP tools and, since v2.3.0, A2A agents. The PoC can use it in place of `poc/gateway.py`. Bifrost has no policy language for these rules, so a small plugin (`bifrost/plugin/`) asks the policy decision point about every request, the way agentgateway's `extAuthz` does.
+
+Bifrost uses cgo (for SQLite), so it is built in a Linux container. You need Docker. On Windows that means Docker inside WSL, with `networkingMode=mirrored` in `.wslconfig` so WSL and Windows share 127.0.0.1.
+
+```bash
+sh bifrost/build.sh          # on Windows: wsl -e sh bifrost/build.sh
+POC_GATEWAY=bifrost python -m poc demo
+POC_GATEWAY=bifrost python -m unittest -v
+```
+
+`build.sh` clones Bifrost `transports/v2.9.1`, applies `bifrost/register.patch`, compiles the plugin in, and builds the image `a2a-poc-bifrost:v2.9.1` on top of the official one. The patch is 4 lines: it registers the plugin as a built-in, because Bifrost loads outside plugins only as Linux `.so` files. The launcher writes `var/bifrost-config.json`, starts a container named `a2a-poc-bifrost-<port>` on the host network, and removes it on stop. Startup takes 10 to 20 seconds. The log is `var/bifrost.log`.
+
+How the policy maps:
+
+- MCP: the plugin sends each request to the PDP's `/authz/mcp-gateway` first. That endpoint applies the built-in gateway's tool rules and mints the Txn-Token. If the PDP allows the request, the plugin swaps the user's token for one to the registry and adds the Txn-Token; if not, the caller gets the PDP's answer. The plugin also cuts `tools/list` down to the tools the runtime may see.
+- A2A: the same `/authz/a2a` check as agentgateway (approvals, 404 for hidden agents, reasons in the error). If allowed, the plugin swaps the token for one to that agent.
+- Bifrost puts the server name in front of each tool (`registry-invoke_agent`). The plugin adds the prefix on the way in and takes it out of `tools/list`, so callers see the same names as with the other gateways. Newer MCP clients such as Claude Code repeat the tool name in an `Mcp-Name` header, so the plugin renames that too.
+- Bifrost lists the registry's tools once at startup, with its own service account (`client_credentials`), not as a user. The registry lets that account call the catalog methods only (`tools/list`, `resources/templates/list` and similar), without a Txn-Token. The mock IdP got a `client_credentials` grant for this; Keycloak already had the service account.
+
+All tests pass with the mock IdP and with Keycloak. Claude Code (Sonnet, `claude -p`) worked through Bifrost for alice's report, bob's refusal and `whoami`. Our first Claude Code run found the `Mcp-Name` problem above, which our own tests had missed; there is a test for it now.
+
+What is different:
+
+| Behavior | Built-in gateway | agentgateway | Bifrost |
+|---|---|---|---|
+| Agent route | `/agents/<id>/a2a` | `/agents/<id>/a2a` | `/agents/a2a/<id>/json-rpc` |
+| Policy change takes effect | Next request | Tool rules about 0.4 s later | Next request (every rule is in the PDP) |
+| Gateway spans | In `var/traces.jsonl` | Sent over OTLP | None. Bifrost passes `traceparent` on unchanged, so the trace stays whole (its OTel plugin was not tried) |
+| Agent card | The agent's `max-age`; `304` works | Always the full card | Fetched and rewritten on every request, sent as `private, no-cache`; `304` works |
+| Trailing slash on the A2A path | Served | Served | `308` redirect to the path without it |
+| A2A request without `A2A-Version` | The agent refuses it (`-32009`) | Same | Accepted: Bifrost always speaks 1.0 to the agent |
+| An error from the agent | Passed on | Passed on | Re-encoded by Bifrost's A2A library: a 401 from the agent reaches the caller as HTTP 200 with JSON-RPC `-32603` |
+| One MCP tool call | One request to the registry | One request | A new MCP session to the registry each time (initialize, call, close) |
+| Startup | Instant | About 1 s | 10 to 20 s |
+
+Before using it for real:
+
+- TCK through Bifrost: 53 MUST requirements pass and 3 fail; the agent alone and the other two gateways pass 55. Bifrost answers streaming and extended-card requests itself instead of passing on the agent's "not supported": a streaming request gets an SSE stream, and the extended card gets `-32007` instead of `-32004`. The card without `max-age` also fails a SHOULD. CI runs this job but does not fail on it.
+- At startup Bifrost downloads an MCP server catalog from getbifrost.ai and model pricing data (about 17,000 records). We found no switch to turn this off, only a setting for the catalog URL.
+- Bifrost blocks connections to private addresses. The PoC allows 127.0.0.1 with `a2a_private_allowlist` and `mcp_oauth_private_allowlist`.
+- A2A needs Bifrost's SQLite config store. An MCP server's URL cannot be changed after it is created, even with `source_of_truth: config.json`; the PoC starts a new container each time.
+- Bifrost's own access control (virtual keys, with tool and agent grants per key) works per key, not per user or group. Its docs list per-user access, SSO and RBAC under Bifrost Enterprise. The PoC does not use any of it: the plugin and the PDP decide.
+
 ## Approvals
 
 An agent can require approval for some users. In `config/policy.json`, `approval_groups` says who may ask and `approvers` says who may decide. Here dave (finance, no approver role) can use the expense agent only after carol (`expense.approve`) approves:
@@ -167,7 +213,7 @@ What we learned wiring it up:
 - So Keycloak only issues the per-hop access tokens, and the starting runtime travels in a transaction token instead (next section). An earlier version kept it in a custom `origin_client` claim through per-runtime client scopes; agentgateway could not ask for those scopes (`scope` is not allowed in its `additionalParams`), which is part of why that approach was dropped.
 - Keycloak refuses to give the registry a token for an agent (`Requested audience not available`), because only the gateway has those audiences. That is the same rule the mock IdP enforces.
 
-All tests pass in all four combinations: mock IdP or Keycloak, built-in gateway or agentgateway. Claude Code also worked against Keycloak + agentgateway; with `whoami` it reported the identity the gateway saw.
+All tests pass in all six combinations: mock IdP or Keycloak, with the built-in gateway, agentgateway or Bifrost. Claude Code also worked against Keycloak + agentgateway; with `whoami` it reported the identity the gateway saw.
 
 ### Keycloak delegation (`act` claims)
 
@@ -195,7 +241,7 @@ A request goes runtime > gateway > registry > gateway > agent. Each hop gets its
 - The purpose limits what the registry may do with it. During a `search_agents` request it cannot create a task; `invoke_agent` may start one, `provide_input` may only continue one, reading a task resource may only call `GetTask`.
 - Every span records the transaction id, so one id ties the audit trail together even across separate traces.
 
-Tests cover each of these, in all four IdP/gateway combinations. The Txn-Token service here is our own small implementation of a draft standard; neither Keycloak nor agentgateway ships one yet.
+Tests cover each of these, in all six IdP/gateway combinations. The Txn-Token service here is our own small implementation of a draft standard; neither Keycloak nor agentgateway ships one yet.
 
 ## Agents asking agents
 
@@ -241,7 +287,7 @@ Near misses do get through: "幫我訂明天下午的會議室" (book a meeting 
 
 `poc/agents/sdk_agent.py` is a leave-request agent written with the official A2A Python SDK (`a2a-sdk` 1.3.1): the SDK's agent executor, task store and JSON-RPC routes, served by uvicorn. In front of it sits a small ASGI middleware that checks the same two tokens as the other agents (the access token for `agent:hr-leave` and the Txn-Token) and passes the user to the SDK, whose task store keeps each user's tasks apart.
 
-Nothing else had to change: the registry finds it, both gateways govern it, the trace runs through it, and Claude Code can use it. One SDK rule to know: an executor must send the Task itself before any status update, or the SDK fails the request.
+Nothing else had to change: the registry finds it, every gateway governs it, the trace runs through it, and Claude Code can use it. One SDK rule to know: an executor must send the Task itself before any status update, or the SDK fails the request.
 
 ## A2A compatibility (TCK)
 
@@ -262,7 +308,7 @@ The first run had 53 failures. Most came from one bug (`POST /a2a/` with a trail
 
 Now: 0 failures, 55 MUST requirements passed. What is not tested: gRPC and HTTP+JSON (this server offers JSON-RPC only), streaming, and the authentication requirements (this TCK version has no automated tests for them).
 
-The TCK also runs through each gateway (`python -m poc.tck_sut --via-gateway`, with `POC_GATEWAY` picking the gateway). That starts a full stack with the test agent behind it and real token checks. The TCK cannot send credentials, so a small test proxy adds alice's token to each request. Both gateways give the same result as the agent alone: 0 failures. Running it this way found two gaps in the built-in gateway (no route for `/a2a/` and no caching headers on the card it serves) and the agentgateway 304 problem above. CI runs all three: direct, built-in, agentgateway.
+The TCK also runs through each gateway (`python -m poc.tck_sut --via-gateway`, with `POC_GATEWAY` picking the gateway). That starts a full stack with the test agent behind it and real token checks. The TCK cannot send credentials, so a small test proxy adds alice's token to each request. The built-in gateway and agentgateway give the same result as the agent alone: 0 failures. Running it this way found two gaps in the built-in gateway (no route for `/a2a/` and no caching headers on the card it serves) and the agentgateway 304 problem above. Through Bifrost 3 MUST requirements fail (see Swap in Bifrost). CI runs all four: direct, built-in, agentgateway, Bifrost.
 
 ## Optional: real LLM answers
 
@@ -278,8 +324,10 @@ Agents use canned text by default so tests stay stable. With `POC_LLM=claude`, a
 | `POC_SEARCH` | `auto` | `keyword`, or `hybrid` to require semantic search; `auto` uses it when `fastembed` is installed |
 | `POC_APPROVAL_WEBHOOK` | empty | Where approval notifications are posted (Slack or Mattermost incoming webhook) |
 | `POC_IDP` | `mock` | `keycloak` to use Keycloak on port 18080 instead of the mock IdP |
-| `POC_GATEWAY` | `builtin` | `agentgateway` to use the agentgateway binary instead of `poc/gateway.py` |
+| `POC_GATEWAY` | `builtin` | `agentgateway` to use the agentgateway binary, `bifrost` to use Bifrost, instead of `poc/gateway.py` |
 | `POC_AGENTGATEWAY_BIN` | `bin/agentgateway-windows-amd64.exe` | Path to the agentgateway binary |
+| `POC_BIFROST_IMAGE` | `a2a-poc-bifrost:v2.9.1` | Docker image built by `bifrost/build.sh` |
+| `POC_BIFROST_LOG_LEVEL` | `info` | `debug` shows why Bifrost could not list an MCP server's tools |
 
 Ports are set in `poc/settings.py` and `config/agents.json` (gateway 18000, registry 18200, PDP 18400, Txn-Token service 18500, mock IdP 18300, Keycloak 18080, agents 18101-18105). agentgateway also opens its admin ports 15000, 15020 and 15021.
 
@@ -291,4 +339,4 @@ Ports are set in `poc/settings.py` and `config/agents.json` (gateway 18000, regi
 - No streaming, push notifications or MCP Tasks. Approvals are decided through a small HTTP API and CLI, with notifications to an inbox and a webhook; there is no approval web page.
 - Transaction tokens follow an IETF draft that may still change. Replacement tokens are used only to record agents delegating; a hop cannot ask for a narrower one.
 - MCP transport answers with plain JSON; there is no SSE stream.
-- It runs as one process with threads (plus the agentgateway process when enabled). Each component already talks to the others over HTTP, so they can be split into separate services. If the Python process is killed instead of stopped with Ctrl+C, the agentgateway process may keep running.
+- It runs as one process with threads (plus the agentgateway process or the Bifrost container when enabled). Each component already talks to the others over HTTP, so they can be split into separate services. If the Python process is killed instead of stopped with Ctrl+C, the agentgateway process or the Bifrost container may keep running (`docker rm -f a2a-poc-bifrost-18000`).

@@ -13,7 +13,7 @@ Claude Code / 示範用 runtime（MCP client，以某位使用者身分登入）
         │  Bearer token
         ▼
 Agent Gateway  :18000   MCP 和 A2A 共用的政策檢查點
-        │               （poc/gateway.py，或 agentgateway 執行檔）
+        │               （poc/gateway.py、agentgateway 執行檔或 Bifrost）
         │  token exchange（不會直接轉傳使用者的 token）
         │  + 一張記錄「這個請求是誰發起的」的 transaction token（Txn-Token 服務 :18500）
         ▼
@@ -35,12 +35,13 @@ Keycloak :18080  選用，真的 Keycloak（keycloak/docker-compose.yml）
 | `poc/agents/` | A2A 1.0 server 和四個示範 Agent（IT 服務台、晨會報表分析、費用簽核、隱藏的資安鑑識），以及 `sdk_agent.py`：用官方 A2A SDK 寫的請假 Agent，和 `consult.py`：一個 Agent 怎麼經過 Gateway 請教另一個 Agent |
 | `poc/idp.py` + `config/users.json` | 假的使用者、群組、角色，以及 token exchange 規則 |
 | `poc/keycloak_realm.py` + `keycloak/` | 用同一份設定產生的 Keycloak realm，以及啟動它的 compose 檔 |
-| `poc/pdp.py` + `poc/approvals.py` + `poc/notify.py` | A2A 呼叫的政策決策服務（兩種 Gateway 共用）、核准申請和核准通知 |
+| `poc/pdp.py` + `poc/approvals.py` + `poc/notify.py` | 政策決策服務（每種 Gateway 都用它）、核准申請和核准通知 |
+| `poc/bifrost_config.py` + `bifrost/` | 用 Bifrost 當 Gateway：它的設定、容器，以及去問 PDP 的 plugin（Go） |
 | `poc/txn.py` | Transaction Token 服務：每個請求一張簽章過的 token，把使用者、runtime、用途和中間委派過的 Agent 帶過每一跳 |
 | `poc/tck_sut.py` | 給官方 A2A TCK（相容性測試工具）測試用的 A2A server 設定 |
 | `poc/keycloak_delegation.py` | Keycloak 委派的設定，以及委派測試用的瀏覽器式登入 |
 | `poc/common/trace.py` | 每一段都帶著 W3C trace context，寫到 `var/traces.jsonl`，也可以用 OTLP 送出 |
-| `tests/` | 49 個驗收測試（搜尋、授權、核准、transaction token、Agent 請教 Agent、非同步 Task、trace、SDK Agent）、6 個 A2A 相容性測試、2 個搜尋測試、6 個 Keycloak 委派測試 |
+| `tests/` | 50 個驗收測試（搜尋、授權、核准、transaction token、Agent 請教 Agent、非同步 Task、trace、SDK Agent）、6 個 A2A 相容性測試、2 個搜尋測試、6 個 Keycloak 委派測試 |
 
 所有 Agent 的資料都是模擬的，不會碰到任何真實系統。
 
@@ -128,6 +129,51 @@ launcher 會根據 `config/policy.json` 產生 `var/agentgateway.yaml`，再啟�
 
 我們實測時，Claude Code 透過 agentgateway 也能正常運作：`search_agents`、`invoke_agent`，再讀一次 resource。
 
+## 換成 Bifrost
+
+[Bifrost](https://github.com/maximhq/bifrost) 是 Maxim AI 出的開源 AI gateway（Go 寫的，Apache-2.0 授權）。它原本是管 LLM API 的 gateway，現在也能提供 MCP 工具，v2.3.0 起還能轉送 A2A Agent。這個 PoC 可以用它取代 `poc/gateway.py`。Bifrost 沒有能表達這些規則的政策語言，所以我們寫了一個小 plugin（`bifrost/plugin/`），每個請求都先去問政策決策服務，做法跟 agentgateway 的 `extAuthz` 一樣。
+
+Bifrost 用到 cgo（為了 SQLite），所以要在 Linux 容器裡編譯，需要 Docker。Windows 上就是 WSL 裡的 Docker，而且 `.wslconfig` 要設 `networkingMode=mirrored`，讓 WSL 和 Windows 共用 127.0.0.1。
+
+```bash
+sh bifrost/build.sh          # Windows：wsl -e sh bifrost/build.sh
+POC_GATEWAY=bifrost python -m poc demo
+POC_GATEWAY=bifrost python -m unittest -v
+```
+
+`build.sh` 會 clone Bifrost 的 `transports/v2.9.1`，套上 `bifrost/register.patch`，把 plugin 編進去，再以官方 image 為底建出 `a2a-poc-bifrost:v2.9.1`。這個 patch 只有 4 行，作用是把 plugin 註冊成內建 plugin，因為 Bifrost 只能用 Linux 的 `.so` 檔載入外部 plugin。launcher 會寫出 `var/bifrost-config.json`，用 host 網路啟動一個叫 `a2a-poc-bifrost-<port>` 的容器，結束時把它刪掉。啟動要 10 到 20 秒，log 在 `var/bifrost.log`。
+
+政策怎麼對應過去：
+
+- MCP：plugin 先把每個請求送到 PDP 的 `/authz/mcp-gateway`。這個端點套用內建 Gateway 的工具規則，並簽發 Txn-Token。PDP 允許的話，plugin 把使用者的 token 換成給 Registry 的 token，再加上 Txn-Token；不允許的話，呼叫端拿到的就是 PDP 的回覆。plugin 也會把 `tools/list` 刪到只剩這個 runtime 能看到的工具。
+- A2A：和 agentgateway 一樣用 `/authz/a2a` 判斷（核准、隱藏的 Agent 回 404、錯誤裡寫明原因）。允許的話，plugin 把 token 換成給該 Agent 的 token。
+- Bifrost 會在每個工具名稱前面加上 server 名稱（`registry-invoke_agent`）。plugin 在請求進來時補上前綴，再從 `tools/list` 拿掉，所以呼叫端看到的名稱和另外兩種 Gateway 一樣。Claude Code 這類較新的 MCP client 會在 `Mcp-Name` header 裡再寫一次工具名稱，所以 plugin 也會一起改。
+- Bifrost 啟動時會用自己的服務帳號（`client_credentials`）向 Registry 拿一次工具清單，不是用任何使用者的身分。Registry 只讓這個帳號呼叫目錄類的方法（`tools/list`、`resources/templates/list` 這類），不需要 Txn-Token。模擬 IdP 為此加了 `client_credentials` grant；Keycloak 本來就有這個服務帳號。
+
+用模擬 IdP 和 Keycloak 都通過全部測試。Claude Code（Sonnet，`claude -p`）透過 Bifrost 跑 alice 的報表分析、bob 被拒絕、`whoami` 都正常。上面那個 `Mcp-Name` 的問題，是第一次用 Claude Code 實跑才發現的，我們自己的測試沒抓到；現在已經補了測試。
+
+不一樣的地方：
+
+| 行為 | 內建 Gateway | agentgateway | Bifrost |
+|---|---|---|---|
+| Agent 的路徑 | `/agents/<id>/a2a` | `/agents/<id>/a2a` | `/agents/a2a/<id>/json-rpc` |
+| 政策改動生效 | 下一個請求 | 工具規則約 0.4 秒後 | 下一個請求（規則全部在 PDP） |
+| Gateway 的 span | 在 `var/traces.jsonl` | 用 OTLP 送出 | 沒有。Bifrost 把 `traceparent` 原樣往下傳，所以 trace 不會斷（它的 OTel plugin 沒有試） |
+| Agent Card | 帶 Agent 的 `max-age`；`304` 正常 | 一律回完整的 card | 每次請求都重新抓、改寫，用 `private, no-cache` 送出；`304` 正常 |
+| A2A 路徑結尾多一個斜線 | 照常處理 | 照常處理 | 回 `308`，轉到沒有斜線的路徑 |
+| A2A 請求沒帶 `A2A-Version` | Agent 拒絕（`-32009`） | 同左 | 接受：Bifrost 對 Agent 一律用 1.0 |
+| Agent 回錯誤 | 原樣轉回 | 原樣轉回 | 被 Bifrost 的 A2A 函式庫重新包裝：Agent 回 401，呼叫端拿到的是 HTTP 200 加 JSON-RPC `-32603` |
+| 一次 MCP 工具呼叫 | 對 Registry 發一個請求 | 一個請求 | 每次都和 Registry 開一個新的 MCP session（初始化、呼叫、關閉） |
+| 啟動時間 | 立刻 | 約 1 秒 | 10 到 20 秒 |
+
+真的要用之前要知道：
+
+- 透過 Bifrost 跑 TCK：MUST 等級的要求 53 項通過、3 項失敗；Agent 單獨跑和另外兩種 Gateway 都是 55 項通過。Bifrost 會自己回應串流和 extended card 的請求，而不是把 Agent「不支援」的回覆轉回來：串流請求拿到的是 SSE，extended card 拿到 `-32007` 而不是 `-32004`。card 沒有 `max-age` 另外沒過一項 SHOULD。CI 會跑這個 job，但它失敗不會讓 CI 失敗。
+- Bifrost 啟動時會從 getbifrost.ai 下載一份 MCP server 目錄，還有模型價格資料（約 17,000 筆）。我們沒找到關掉的開關，只有一個可以改目錄網址的設定。
+- Bifrost 會擋掉連到私有位址的連線。PoC 用 `a2a_private_allowlist` 和 `mcp_oauth_private_allowlist` 放行 127.0.0.1。
+- A2A 需要 Bifrost 的 SQLite 設定庫。MCP server 建立之後網址就不能改，就算設 `source_of_truth: config.json` 也一樣；PoC 每次都開新的容器。
+- Bifrost 自己的存取控制（virtual key，每把 key 設定能用哪些工具和 Agent）是以 key 為單位，不是以使用者或群組為單位。它的文件把以使用者為單位的權限、SSO 和 RBAC 列在 Bifrost Enterprise。PoC 都沒用到這些：由 plugin 和 PDP 決定。
+
 ## 核准流程
 
 有些 Agent 對部分使用者需要先核准。`config/policy.json` 裡的 `approval_groups` 是誰可以申請，`approvers` 是誰可以核准。這裡 dave（財務部、沒有簽核角色）要用費用簽核 Agent，必須先經過 carol（有 `expense.approve`）核准：
@@ -167,7 +213,7 @@ POC_IDP=keycloak POC_GATEWAY=agentgateway python -m unittest -v
 - 所以 Keycloak 只負責每一跳的 access token，發起的 runtime 改放在 transaction token 裡（見下一節）。舊版是用每個 runtime 一個 client scope、把 `origin_client` claim 一路帶下去；但 agentgateway 沒辦法要求這種 scope（它的 `additionalParams` 不允許 `scope`），這也是改掉這個做法的原因之一。
 - Keycloak 會拒絕 Registry 換發 Agent 的 token（`Requested audience not available`），因為只有 Gateway 有那些 audience。這和模擬 IdP 的規則一樣。
 
-四種組合（模擬 IdP 或 Keycloak，內建 Gateway 或 agentgateway）都通過全部測試。Claude Code 接 Keycloak + agentgateway 也能正常運作，用 `whoami` 回報的是 Gateway 認定的身分。
+六種組合（模擬 IdP 或 Keycloak，搭配內建 Gateway、agentgateway 或 Bifrost）都通過全部測試。Claude Code 接 Keycloak + agentgateway 也能正常運作，用 `whoami` 回報的是 Gateway 認定的身分。
 
 ### Keycloak 委派（`act` claim）
 
@@ -195,7 +241,7 @@ POC_IDP=keycloak python -m unittest tests.test_keycloak_delegation -v
 - 用途會限制 Registry 能做的事：處理 `search_agents` 時不能建立 Task；`invoke_agent` 才能建立，`provide_input` 只能接續既有的 Task，讀 Task resource 只能呼叫 `GetTask`。
 - 每個 span 都記錄交易編號，就算分成好幾條 trace，也能用同一個編號把稽核紀錄串起來。
 
-以上每一點都有測試，四種 IdP/Gateway 組合都通過。這裡的 Txn-Token 服務是我們自己照草案寫的小型實作，Keycloak 和 agentgateway 目前都還沒有內建。
+以上每一點都有測試，六種 IdP/Gateway 組合都通過。這裡的 Txn-Token 服務是我們自己照草案寫的小型實作，Keycloak 和 agentgateway 目前都還沒有內建。
 
 ## Agent 請教 Agent
 
@@ -241,7 +287,7 @@ agentgateway 1.7 已經把 `config.tracing` 標為過時，產生的設定改用
 
 `poc/agents/sdk_agent.py` 是一個請假 Agent，用官方 A2A Python SDK（`a2a-sdk` 1.3.1）寫成：用 SDK 的 agent executor、task store 和 JSON-RPC 路由，由 uvicorn 執行。前面加了一層小小的 ASGI middleware，檢查跟其他 Agent 一樣的兩張 token（給 `agent:hr-leave` 的 access token 和 Txn-Token），再把使用者交給 SDK；SDK 的 task store 會把每個使用者的 Task 分開。
 
-其他部分完全不用改：Registry 找得到它，兩種 Gateway 都管得到它，trace 也串得起來，Claude Code 也能用。SDK 有一條規則要注意：executor 一定要先送出 Task 本身，才能更新狀態，不然 SDK 會讓這個請求失敗。
+其他部分完全不用改：Registry 找得到它，每種 Gateway 都管得到它，trace 也串得起來，Claude Code 也能用。SDK 有一條規則要注意：executor 一定要先送出 Task 本身，才能更新狀態，不然 SDK 會讓這個請求失敗。
 
 ## A2A 相容性測試（TCK）
 
@@ -262,7 +308,7 @@ python run_tck.py --sut-host http://127.0.0.1:18199 --transport jsonrpc
 
 現在：0 個失敗，55 個 MUST 項目通過。沒測到的有：gRPC 和 HTTP+JSON（這個 server 只提供 JSON-RPC）、streaming，以及驗證相關的要求（這版 TCK 沒有這部分的自動測試）。
 
-TCK 也會經過兩種 Gateway 各跑一次（`python -m poc.tck_sut --via-gateway`，用 `POC_GATEWAY` 選 Gateway）。這會起一整套服務，測試用的 Agent 放在 Gateway 後面，token 檢查都是真的。TCK 沒辦法帶憑證，所以前面放一個測試用的小 proxy，幫每個請求加上 alice 的 token。兩種 Gateway 的結果都跟直接打 Agent 一樣：0 個失敗。這樣跑抓到內建 Gateway 的兩個缺口（沒有 `/a2a/` 的路由、轉出去的 card 沒有快取 header），以及上面 agentgateway 碰到 304 的問題。CI 三種都會跑：直接、內建 Gateway、agentgateway。
+TCK 也會經過每種 Gateway 各跑一次（`python -m poc.tck_sut --via-gateway`，用 `POC_GATEWAY` 選 Gateway）。這會起一整套服務，測試用的 Agent 放在 Gateway 後面，token 檢查都是真的。TCK 沒辦法帶憑證，所以前面放一個測試用的小 proxy，幫每個請求加上 alice 的 token。內建 Gateway 和 agentgateway 的結果都跟直接打 Agent 一樣：0 個失敗。這樣跑抓到內建 Gateway 的兩個缺口（沒有 `/a2a/` 的路由、轉出去的 card 沒有快取 header），以及上面 agentgateway 碰到 304 的問題。經過 Bifrost 時有 3 項 MUST 沒過（見「換成 Bifrost」）。CI 四種都會跑：直接、內建 Gateway、agentgateway、Bifrost。
 
 ## 選用：讓 Agent 用真的 LLM 回答
 
@@ -278,8 +324,10 @@ TCK 也會經過兩種 Gateway 各跑一次（`python -m poc.tck_sut --via-gatew
 | `POC_SEARCH` | `auto` | `keyword`，或 `hybrid` 一定要用語意搜尋；`auto` 是有裝 `fastembed` 就用 |
 | `POC_APPROVAL_WEBHOOK` | 空 | 核准通知要送到哪裡（Slack 或 Mattermost 的 incoming webhook） |
 | `POC_IDP` | `mock` | 設成 `keycloak` 就改用 18080 埠的 Keycloak，不用模擬 IdP |
-| `POC_GATEWAY` | `builtin` | 設成 `agentgateway` 就改用 agentgateway 執行檔，不用 `poc/gateway.py` |
+| `POC_GATEWAY` | `builtin` | 設成 `agentgateway` 改用 agentgateway 執行檔，設成 `bifrost` 改用 Bifrost，不用 `poc/gateway.py` |
 | `POC_AGENTGATEWAY_BIN` | `bin/agentgateway-windows-amd64.exe` | agentgateway 執行檔的路徑 |
+| `POC_BIFROST_IMAGE` | `a2a-poc-bifrost:v2.9.1` | `bifrost/build.sh` 建出來的 Docker image |
+| `POC_BIFROST_LOG_LEVEL` | `info` | 設成 `debug` 可以看到 Bifrost 為什麼拿不到 MCP server 的工具清單 |
 
 連接埠設定在 `poc/settings.py` 和 `config/agents.json`（Gateway 18000、Registry 18200、PDP 18400、Txn-Token 服務 18500、模擬 IdP 18300、Keycloak 18080、Agent 18101-18105）。agentgateway 另外會開管理用的 15000、15020、15021 埠。
 
@@ -291,4 +339,4 @@ TCK 也會經過兩種 Gateway 各跑一次（`python -m poc.tck_sut --via-gatew
 - 沒有 streaming、push notification、MCP Tasks。核准是透過一個簡單的 HTTP API 和 CLI 處理，有收件匣和 webhook 通知，但沒有核准網頁。
 - Transaction token 依據的是還在變動的 IETF 草案。替換 token 只用來記錄 Agent 的委派；某一跳不能要求一張權限更小的。
 - MCP 傳輸只回一般 JSON，沒有 SSE stream。
-- 全部在同一個 process 裡用 thread 執行（啟用時另外加上 agentgateway 的 process）。各元件之間本來就走 HTTP，要拆成獨立服務並不難。如果直接砍掉 Python process 而不是按 Ctrl+C，agentgateway 的 process 可能會留著。
+- 全部在同一個 process 裡用 thread 執行（啟用時另外加上 agentgateway 的 process 或 Bifrost 的容器）。各元件之間本來就走 HTTP，要拆成獨立服務並不難。如果直接砍掉 Python process 而不是按 Ctrl+C，agentgateway 的 process 或 Bifrost 的容器可能會留著（`docker rm -f a2a-poc-bifrost-18000`）。

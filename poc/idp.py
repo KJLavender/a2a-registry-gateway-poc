@@ -92,6 +92,23 @@ class IdentityProvider:
         })
         return self._sign(exchanged)
 
+    def client_credentials(self, client_id: str, client_secret: str, audience: str) -> str:
+        """A service's own token, shaped like a Keycloak service-account token (no user, no groups)."""
+        try:
+            client = client_entry(self.clients, client_id)
+        except KeyError:
+            client = {}
+        if client.get("type") != "service" or not hmac.compare_digest(client.get("secret", ""), client_secret):
+            raise ExchangeError("invalid_client", "client authentication failed")
+        if not any(fnmatch.fnmatchcase(audience, p) for p in client.get("exchange", {}).get("to", [])):
+            raise ExchangeError("invalid_target", f"{client_id} may not obtain tokens for {audience!r}")
+        now = int(time.time())
+        account = f"service-account-{client_id}"
+        return self._sign({
+            "iss": self.settings.issuer, "sub": account, "preferred_username": account, "aud": audience,
+            "azp": client_id, "iat": now, "exp": now + EXCHANGED_TOKEN_TTL, "jti": str(uuid.uuid4()),
+        })
+
 
 def make_app(idp: IdentityProvider):
     token_path = idp.settings.token_endpoint.removeprefix(idp.settings.idp_url)
@@ -104,7 +121,7 @@ def make_app(idp: IdentityProvider):
                 "issuer": idp.settings.issuer,
                 "token_endpoint": idp.settings.token_endpoint,
                 "jwks_uri": idp.settings.jwks_uri,
-                "grant_types_supported": ["password", TOKEN_EXCHANGE],
+                "grant_types_supported": ["password", "client_credentials", TOKEN_EXCHANGE],
                 "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
             })
         if req.method == "GET" and req.path == jwks_path:
@@ -123,6 +140,9 @@ def make_app(idp: IdentityProvider):
                 elif grant == TOKEN_EXCHANGE:
                     token = idp.exchange(form.get("client_id", ""), form.get("client_secret", ""),
                                          form.get("subject_token", ""), form.get("audience", ""))
+                elif grant == "client_credentials":
+                    token = idp.client_credentials(form.get("client_id", ""), form.get("client_secret", ""),
+                                                   form.get("audience", ""))
                 else:
                     return Response(400, {"error": "unsupported_grant_type"})
             except ExchangeError as e:

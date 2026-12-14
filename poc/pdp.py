@@ -1,10 +1,12 @@
-"""Policy Decision Point service: A2A authorization for agentgateway (extAuthz) and the approval API.
+"""Policy Decision Point service: authorization for agentgateway (extAuthz) and Bifrost (its plugin), and the approval API.
 
 Routes
   ANY  /authz/a2a                       agentgateway extAuthz (HTTP). 200 = allow; otherwise the status and
                                         JSON-RPC error body are what the caller sees.
   ANY  /authz/mcp                       agentgateway extAuthz on the MCP route: mints the request's Txn-Token
                                         (poc/txn.py), which agentgateway passes on to the registry.
+  ANY  /authz/mcp-gateway               the Bifrost plugin's MCP check: the tool rules agentgateway expresses
+                                        in CEL, plus the Txn-Token (see _authz_mcp_gateway)
   GET  /approvals                       pending requests the caller may decide, plus the caller's own
   POST /approvals/{id}/approve|reject   decide a request (approver rule from policy.json; not your own)
   GET  /notifications                   the caller's approval notifications (poc/notify.py)
@@ -24,6 +26,7 @@ from poc.common import trace
 from poc.common.a2a import POLICY_DENIED, camel_keys, is_continuation, is_new_task, message_text
 from poc.common.identity import Principal, Verifier
 from poc.common.jwt import TokenError
+from poc.common.mcp import RESOURCE_NOT_FOUND, tool_result
 from poc.common.web import Request, Response, RpcError, rpc_response
 from poc.notify import Notifier
 from poc.policy import ALLOW, APPROVAL, Decision, PolicyStore
@@ -122,6 +125,8 @@ class PolicyDecisionPoint:
             return self._authz(req)
         if req.path == "/authz/mcp":
             return self._authz_mcp(req)
+        if req.path == "/authz/mcp-gateway":
+            return self._authz_mcp_gateway(req)
         if req.method == "POST" and req.path == "/approvals/restore":
             return self._restore(req)
         if req.method == "GET" and req.path == "/approvals":
@@ -202,6 +207,58 @@ class PolicyDecisionPoint:
                 sp.set(error=str(e))
                 return Response(401, {"error": f"unauthorized: {e}"})
         return Response(200, {"allow": True}, {"Txn-Token": token})
+
+    def _authz_mcp_gateway(self, req: Request) -> Response:
+        """Every MCP decision, for a gateway that cannot express the tool rules itself (the Bifrost plugin).
+
+        The same rules as the built-in gateway (poc/gateway.py, GatewayMcp). Answers:
+          200 {"allow": true, "tools": [...]} + Txn-Token: forward the request. `tools` is what this runtime
+              may see in tools/list; the gateway filters the list it gets back.
+          X-Authz-Final: 1 + status and body: send this to the caller instead (a refusal or an MCP answer).
+        """
+        subject_token = req.headers.get("x-subject-token", "")
+        p = self._principal(subject_token)
+        if isinstance(p, Response):
+            return p
+        try:
+            rpc = json.loads(req.body or b"{}")
+        except ValueError:
+            rpc = {}
+        rpc = rpc if isinstance(rpc, dict) else {}
+        method = str(rpc.get("method", ""))
+        params = rpc.get("params") if isinstance(rpc.get("params"), dict) else {}
+        tools = self.policy.distributed_tools(p.origin_client)
+
+        def final(result: Any = None, error: RpcError | None = None) -> Response:
+            return Response(200, rpc_response(rpc.get("id"), result, error=error), {"X-Authz-Final": "1"})
+
+        with trace.span(f"pdp mcp {method or req.method}", COMPONENT, req.headers.get("traceparent"),
+                        user=p.username, runtime=p.origin_client) as sp:
+            if method == "tools/call":
+                name = str(params.get("name", ""))
+                if name not in tools:  # not distributed to this runtime
+                    sp.set(policy_effect="deny", reason="tool not distributed")
+                    return final(error=RpcError(-32602, f"Unknown tool: {name}"))
+                decision = self.policy.tool_call(p, name)
+                sp.set(policy_effect=decision.effect, policy_rule=decision.rule, decision_id=decision.decision_id)
+                if not decision.allowed:
+                    return final(tool_result({"error": "denied by gateway policy", **decision.to_dict()},
+                                             is_error=True))
+            elif "invoke_agent" not in tools:  # task resources only for runtimes that can delegate
+                if method == "resources/templates/list":
+                    return final({"resourceTemplates": []})
+                if method == "resources/list":
+                    return final({"resources": []})
+                if method == "resources/read":
+                    return final(error=RpcError(RESOURCE_NOT_FOUND, "Resource not found", {"uri": params.get("uri")}))
+            headers = {}
+            if method:  # a JSON-RPC message, not a GET/DELETE on the MCP session
+                try:
+                    headers["Txn-Token"] = self.txn.mint(subject_token, mcp_purpose(method, params))
+                except (TokenError, OSError) as e:
+                    sp.set(error=str(e))
+                    return Response(401, {"error": f"unauthorized: {e}"})
+        return Response(200, {"allow": True, "tools": sorted(tools)}, headers)
 
     def _restore(self, req: Request) -> Response:
         """Called by the registry when a call allowed by an approval failed before reaching the agent."""

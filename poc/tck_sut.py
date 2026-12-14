@@ -26,7 +26,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable
-from urllib import error as urlerror, request as urlrequest
+from urllib import error as urlerror, parse as urlparse, request as urlrequest
 
 from poc.agents.base import A2AAgent, TaskContext, TaskRejected
 from poc.common.a2a import ROLE_AGENT, new_id
@@ -91,20 +91,29 @@ def build(base_url: str, verify: Callable[[str, str], dict[str, Any]] | None = N
     return agent
 
 
-def _credential_proxy(target: str, public_url: str, token: str) -> Callable[[Request], Response]:
-    """Test-only: forward to `target` with a bearer token, so the TCK can reach an authenticated gateway."""
+def _credential_proxy(target: str, public_url: str, token: str, a2a_path: str = "/a2a") -> Callable[[Request], Response]:
+    """Test-only: forward to `target` with a bearer token, so the TCK can reach an authenticated gateway.
+
+    `a2a_path` is the gateway's JSON-RPC path under `target` (Bifrost: /json-rpc); the TCK always sees /a2a.
+    """
     opener = urlrequest.build_opener(urlrequest.ProxyHandler({}))
     passed = ("content-type", "a2a-version", "accept", "if-none-match", "a2a-extensions")
 
     def app(req: Request) -> Response:
         headers = {k: v for k, v in req.headers.items() if k in passed}
         headers["Authorization"] = f"Bearer {token}"
-        call = urlrequest.Request(target + req.path, data=req.body or None, method=req.method, headers=headers)
-        try:
-            with opener.open(call, timeout=60) as resp:
-                status, body, got = resp.status, resp.read(), resp.headers
-        except urlerror.HTTPError as e:
-            status, body, got = e.code, e.read(), e.headers
+        path = a2a_path + req.path[len("/a2a"):] if req.path.startswith("/a2a") else req.path
+        url = target + path
+        for _ in range(2):  # follow one 307/308 (Bifrost redirects a trailing slash), as an HTTP client would
+            call = urlrequest.Request(url, data=req.body or None, method=req.method, headers=headers)
+            try:
+                with opener.open(call, timeout=60) as resp:
+                    status, body, got = resp.status, resp.read(), resp.headers
+            except urlerror.HTTPError as e:
+                status, body, got = e.code, e.read(), e.headers
+            if status not in (307, 308) or not got.get("Location"):
+                break
+            url = urlparse.urljoin(url, got["Location"])
         out = {k: v for k, v in got.items() if k.lower() in ("content-type", "cache-control", "etag")}
         if req.path.endswith("agent-card.json") and status == 200:
             card = json.loads(body)
@@ -137,8 +146,9 @@ def run_via_gateway(port: int) -> list[Any]:
     stack = start_stack(settings)
     agent = build(settings.agent_url("tck-sut"), make_verifier(settings), TxnVerifier(settings).verify)
     public = f"http://127.0.0.1:{port}"
-    proxy = _credential_proxy(f"{settings.gateway_url}/agents/tck-sut", public,
-                              login(settings, "alice", "orchestrator-runtime"))
+    proxy = _credential_proxy(settings.gateway_agent_base("tck-sut"), public,
+                              login(settings, "alice", "orchestrator-runtime"),
+                              settings.gateway_a2a_url("tck-sut").removeprefix(settings.gateway_agent_base("tck-sut")))
     servers = [serve(agent, "127.0.0.1", settings.agent_ports["tck-sut"]), serve(proxy, "127.0.0.1", port)]
     print(f"gateway: {settings.gateway_impl} on {settings.gateway_url}; TCK target: {public}")
     return [stack, *servers]

@@ -1,0 +1,22 @@
+diff --git a/transports/bifrost-http/server/plugins.go b/transports/bifrost-http/server/plugins.go
+index 408705c..572d2d1 100644
+--- a/transports/bifrost-http/server/plugins.go
++++ b/transports/bifrost-http/server/plugins.go
+@@ -8,6 +8,7 @@ import (
+ 
+ 	"github.com/maximhq/bifrost/core/schemas"
+ 	"github.com/maximhq/bifrost/plugins/compat"
++	pocauthz "example.com/a2apoc/pocauthz"
+ 	"github.com/maximhq/bifrost/plugins/governance"
+ 	"github.com/maximhq/bifrost/plugins/logging"
+ 	"github.com/maximhq/bifrost/plugins/maxim"
+@@ -200,6 +201,9 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
+ 		}
+ 		return compat.Init(*compatConfig, logger, bifrostConfig.ModelCatalog)
+ 
++	case pocauthz.PluginName: // the A2A PoC's plugin (bifrost/plugin), compiled in
++		return pocauthz.Init(pluginConfig)
++
+ 	case modelcatalogresolver.PluginName:
+ 		return modelcatalogresolver.Init(bifrostConfig.ModelCatalog, logger)
+ 
